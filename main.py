@@ -6,22 +6,27 @@ import re
 import sqlite3
 from pathlib import Path
 
+from aiocqhttp.exceptions import ActionFailed, ApiNotAvailable
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.message_components import Node, Nodes, Plain
-from astrbot.api.star import Context, Star, StarTools, register
+from astrbot.api.star import Context, Star, StarTools
 
-if __package__:
-    from .birthday_service import BirthdayService
-    from .moegirl_api import MoegirlBirthdayFetcher
-    from .storage import BirthdayEntry, BirthdayStore, date_key
-else:
-    from birthday_service import BirthdayService
-    from moegirl_api import MoegirlBirthdayFetcher
-    from storage import BirthdayEntry, BirthdayStore, date_key
+from .birthday_service import BirthdayService
+from .moegirl_api import MoegirlBirthdayFetcher
+from .storage import (
+    BEIJING,
+    MAX_ATTEMPTS,
+    RETRY_SECONDS,
+    Attempt,
+    BirthdayEntry,
+    BirthdayStore,
+    Subscription,
+    date_key,
+)
 
 PLUGIN_NAME = "astrbot_plugin_anime_birthday"
-BEIJING = dt.timezone(dt.timedelta(hours=8))
+SEND_TIMEOUT = 60
 FEED_INCLUDE = {
     "gal": {"gal", "gal_anime", "unknown"},
     "game": {"game", "game_anime", "unknown"},
@@ -54,21 +59,13 @@ SECTIONS = (
 )
 
 
-@register(
-    PLUGIN_NAME,
-    "ma114514",
-    "本地缓存角色生日，按类型订阅每日推送",
-    "1.0.0",
-    "https://github.com/ma114514/astrbot_plugin_anime_birthday",
-)
 class AnimeBirthdayPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig | dict | None = None):
         super().__init__(context)
         self.config = config if config is not None else {}
         self._store: BirthdayStore | None = None
         self._service: BirthdayService | None = None
-        self._subscriptions: dict[str, dict] = {}
-        self._attempts: dict[str, tuple[str, int, float]] = {}
+        self._subscriptions: dict[str, Subscription] = {}
         self._sched_task: asyncio.Task | None = None
         self._initialize_lock = asyncio.Lock()
         self._state_lock = asyncio.Lock()
@@ -110,6 +107,14 @@ class AnimeBirthdayPlugin(Star):
             )
             self._store = store
             self._subscriptions = subscriptions
+            today = self._now().date().isoformat()
+            if any(
+                sub.attempt and sub.attempt.day == today and sub.attempt.retry_at is None
+                for sub in subscriptions.values()
+            ):
+                logger.warning(
+                    "[%s] 今天有发送结果待确认，请查看 /生日订阅列表 并核对消息", PLUGIN_NAME
+                )
             self._service = BirthdayService(
                 store,
                 fetcher,
@@ -224,90 +229,160 @@ class AnimeBirthdayPlugin(Star):
         if note:
             contents.append(note)
         contents.append("数据来源：萌娘百科")
-        nodes = [Node(uin=10000, name="角色生日播报", content=[Plain(text)]) for text in contents]
+        nodes = [Node(uin="10000", name="角色生日播报", content=[Plain(text)]) for text in contents]
         return MessageChain(chain=[Nodes(nodes=nodes)])
 
-    def _supports_forward(self, umo: str) -> bool:
-        getter = getattr(self.context, "get_platform_inst", None)
-        platform = getter(umo.split(":", 1)[0]) if getter else None
-        return platform is not None and platform.meta().name == "aiocqhttp"
-
-    async def _send_to_session(
-        self, umo: str, chars: list[dict], month: int, day: int, text: str, note: str
-    ) -> bool:
-        try:
+    def _message(
+        self, umo: str, entry: BirthdayEntry, month: int, day: int, feed: str
+    ) -> MessageChain:
+        note = self._cache_note(entry)
+        if self._bool_cfg("use_forward", False):
+            platform = self.context.get_platform_inst(umo.split(":", 1)[0])
+            chars = self._filter_characters(entry.characters, feed)
             if (
-                self._bool_cfg("use_forward", False)
-                and self._supports_forward(umo)
+                platform is not None
+                and platform.meta().name == "aiocqhttp"
                 and len(chars) > self._int_cfg("max_characters", 30, 1, 200)
             ):
-                chain = self._build_forward_chain(chars, month, day, note)
-            else:
-                # 平台可能修改消息链，逐会话创建，只复用渲染后的文本。
-                chain = MessageChain(chain=[Plain(text)])
-            return bool(await asyncio.wait_for(self.context.send_message(umo, chain), timeout=60))
-        except Exception as exc:  # noqa: BLE001 - 平台适配器的异常类型不统一。
-            logger.warning(f"[{PLUGIN_NAME}] 推送到 {umo} 失败：{exc}")
-            return False
+                return self._build_forward_chain(chars, month, day, note)
+        text = self._build_text(entry.characters, month, day, feed, note)
+        return MessageChain(chain=[Plain(text)])
 
-    def _eligible(self, umo: str, info: dict, now: dt.datetime) -> bool:
-        today = now.date().isoformat()
-        if info.get("last_sent") == today:
+    async def _send_to_session(self, umo: str, chain: MessageChain) -> bool | None:
+        try:
+            result = await asyncio.wait_for(self.context.send_message(umo, chain), SEND_TIMEOUT)
+        except (ApiNotAvailable, ActionFailed) as exc:
+            logger.warning("[%s] %s 未发送（%s）", PLUGIN_NAME, umo, type(exc).__name__)
             return False
-        date, count, retry = self._attempts.get(umo, (today, 0, 0))
-        return date != today or (count < 3 and now.timestamp() >= retry)
+        except Exception as exc:  # 各平台的超时、连接中断等异常不能证明消息未送达。
+            logger.warning("[%s] %s 发送结果待确认（%s）", PLUGIN_NAME, umo, type(exc).__name__)
+            return None
+        if result is not True and result is not False:
+            logger.warning("[%s] %s 缺少明确回执，请核对会话消息", PLUGIN_NAME, umo)
+            return None
+        return result
+
+    def _remember(self, umo: str, current: Subscription | None):
+        if current is None:
+            self._subscriptions.pop(umo, None)
+        else:
+            self._subscriptions[umo] = current
+
+    async def _begin_attempt(
+        self, umo: str, info: Subscription, date: str, *, failed: bool = False
+    ) -> Attempt | None:
+        async with self._state_lock:
+            now = self._now()
+            if (
+                self._closed
+                or now.date().isoformat() != date
+                or self._subscriptions.get(umo) is not info
+            ):
+                return None
+            write = asyncio.create_task(
+                asyncio.to_thread(self._store.begin_attempt, umo, info, now, failed=failed)
+            )
+            try:
+                reserved, current = await asyncio.shield(write)
+            except asyncio.CancelledError:
+                # SQLite 的线程仍在执行。确认本次写入成功且确定未调用平台才撤销。
+                try:
+                    reserved, current = await write
+                    if reserved and not failed:
+                        await asyncio.to_thread(
+                            self._store.cancel_unsent, umo, current.attempt, info.attempt
+                        )
+                    else:
+                        self._remember(umo, current)
+                except (OSError, sqlite3.Error):
+                    logger.exception("[%s] %s 中止发送时更新投递记录失败", PLUGIN_NAME, umo)
+                raise
+            self._remember(umo, current)
+            if not reserved or failed:
+                return None
+            return current.attempt
+
+    async def _finish_attempt(self, umo: str, attempt: Attempt, sent: bool, finished: dt.datetime):
+        async with self._state_lock:
+            updated = await asyncio.to_thread(
+                self._store.finish_attempt, umo, attempt, sent, finished
+            )
+            self._remember(umo, updated)
+
+    async def _deliver(
+        self, umo: str, info: Subscription, entry: BirthdayEntry, month: int, day: int, date: str
+    ) -> bool:
+        try:
+            chain = self._message(umo, entry, month, day, info.feed)
+        except Exception as exc:
+            logger.warning("[%s] %s 消息准备失败（%s）", PLUGIN_NAME, umo, type(exc).__name__)
+            if date:
+                await self._begin_attempt(umo, info, date, failed=True)
+            return False
+        if not date:
+            return await self._send_to_session(umo, chain) is True
+        attempt = await self._begin_attempt(umo, info, date)
+        if attempt is None:
+            return False
+        if self._closed or self._now().date().isoformat() != date:
+            async with self._state_lock:
+                await asyncio.to_thread(self._store.cancel_unsent, umo, attempt, info.attempt)
+                self._subscriptions = await asyncio.to_thread(self._store.subscriptions)
+            return False
+        # 只有收到明确结果后才解除待确认状态。发送期间取消或进程退出不会触发重发。
+        sent = await self._send_to_session(umo, chain)
+        if sent is not None:
+            # 重载必须等待已知回执落库，否则新调度器可能只读到待确认标记。
+            write = asyncio.create_task(self._finish_attempt(umo, attempt, sent, self._now()))
+            try:
+                await asyncio.shield(write)
+            except asyncio.CancelledError:
+                try:
+                    await write
+                except (OSError, sqlite3.Error):
+                    logger.exception("[%s] %s 停止时未能保存回执，请核对消息", PLUGIN_NAME, umo)
+                raise
+        return sent is True
 
     async def _push_to_all(self, month: int, day: int, scheduled_date: str = "") -> tuple[int, int]:
         async with self._push_lock:
             now = self._now()
+            if self._closed or (scheduled_date and scheduled_date != now.date().isoformat()):
+                return 0, 0
             subs = {
                 umo: info
                 for umo, info in self._subscriptions.items()
-                if not scheduled_date or self._eligible(umo, info, now)
+                if not scheduled_date or info.delay(now) == 0
             }
             if not subs:
                 return 0, 0
-            if scheduled_date:
-                for umo in subs:
-                    old_day, count, _ = self._attempts.get(umo, (scheduled_date, 0, 0))
-                    self._attempts[umo] = (
-                        scheduled_date,
-                        count + 1 if old_day == scheduled_date else 1,
-                        now.timestamp() + 600,
-                    )
-            entry = await self._service.get(month, day)
-            note = self._cache_note(entry)
-            rendered = {}
+            try:
+                entry = await self._service.get(month, day)
+            except Exception as exc:
+                if not scheduled_date:
+                    raise
+                logger.warning("[%s] 获取生日数据失败（%s）", PLUGIN_NAME, type(exc).__name__)
+                for umo, info in subs.items():
+                    await self._begin_attempt(umo, info, scheduled_date, failed=True)
+                return 0, len(subs)
+
             successful = 0
+            storage_error = None
             for index, (umo, info) in enumerate(subs.items()):
                 if index:
                     await asyncio.sleep(1)
-                if self._closed:
+                if self._closed or self._now().date() != now.date():
                     break
-                if scheduled_date and self._now().date().isoformat() != scheduled_date:
-                    break  # 抓取跨过午夜后，不再发送昨天的生日。
                 if self._subscriptions.get(umo) is not info:
-                    continue  # 抓取期间退订或更改了偏好。
-                feed = info["type"]
-                if feed not in rendered:
-                    chars = self._filter_characters(entry.characters, feed)
-                    rendered[feed] = (chars, self._build_text(chars, month, day, feed, note))
-                chars, text = rendered[feed]
-                if await self._send_to_session(umo, chars, month, day, text, note):
-                    successful += 1
-                    if scheduled_date:
-                        async with self._state_lock:
-                            current = self._subscriptions.get(umo)
-                            if current is not None:
-                                current["last_sent"] = scheduled_date
-                                try:
-                                    await asyncio.to_thread(
-                                        self._store.mark_sent, umo, scheduled_date
-                                    )
-                                except (OSError, sqlite3.Error):
-                                    logger.exception(
-                                        f"[{PLUGIN_NAME}] 推送成功但保存发送记录失败；重启后可能重发"
-                                    )
+                    continue
+                try:
+                    if await self._deliver(umo, info, entry, month, day, scheduled_date):
+                        successful += 1
+                except (OSError, sqlite3.Error) as exc:
+                    logger.exception("[%s] %s 无法保存投递状态", PLUGIN_NAME, umo)
+                    storage_error = exc
+            if storage_error:
+                raise storage_error
             return successful, len(subs)
 
     def _next_delay(self, now: dt.datetime) -> float | None:
@@ -322,13 +397,10 @@ class AnimeBirthdayPlugin(Star):
         if now < target:
             return (target - now).total_seconds()
         waits = [(target + dt.timedelta(days=1) - now).total_seconds()]
-        today = now.date().isoformat()
-        for umo, info in self._subscriptions.items():
-            if info.get("last_sent") == today:
-                continue
-            date, count, retry = self._attempts.get(umo, (today, 0, 0))
-            if date != today or count < 3:
-                waits.append(max(0, retry - now.timestamp()) if date == today else 0)
+        for info in self._subscriptions.values():
+            delay = info.delay(now)
+            if delay is not None and (now + dt.timedelta(seconds=delay)).date() == now.date():
+                waits.append(delay)
         return min(waits)
 
     async def _scheduler_loop(self):
@@ -348,8 +420,10 @@ class AnimeBirthdayPlugin(Star):
                 raise
             except Exception:  # noqa: BLE001 - 独立定时任务必须记录异常并继续运行。
                 logger.exception(f"[{PLUGIN_NAME}] 定时推送失败，稍后重试")
+                if self._closed:
+                    return
                 try:
-                    await asyncio.wait_for(self._wake.wait(), timeout=600)
+                    await asyncio.wait_for(self._wake.wait(), timeout=RETRY_SECONDS)
                 except asyncio.TimeoutError:
                     pass
 
@@ -417,9 +491,7 @@ class AnimeBirthdayPlugin(Star):
             return
         umo = event.unified_msg_origin
         async with self._state_lock:
-            await asyncio.to_thread(self._store.subscribe, umo, feed)
-            old = self._subscriptions.get(umo, {})
-            self._subscriptions[umo] = {"type": feed, "last_sent": old.get("last_sent", "")}
+            self._subscriptions[umo] = await asyncio.to_thread(self._store.subscribe, umo, feed)
         self._wake.set()
         hour = self._int_cfg("send_hour", 8, 0, 23)
         minute = self._int_cfg("send_minute", 0, 0, 59)
@@ -439,7 +511,6 @@ class AnimeBirthdayPlugin(Star):
             existed = umo in self._subscriptions
             await asyncio.to_thread(self._store.unsubscribe, umo)
             self._subscriptions.pop(umo, None)
-            self._attempts.pop(umo, None)
         self._wake.set()
         yield event.plain_result("已退订每日生日推送。" if existed else "本会话尚未订阅。")
 
@@ -449,25 +520,67 @@ class AnimeBirthdayPlugin(Star):
         if not self._check_admin(event):
             yield event.plain_result("只有管理员可以查看订阅列表。")
             return
-        lines = [f"共 {len(self._subscriptions)} 个会话已订阅："]
-        lines.extend(
-            f"{i}. [{FEED_LABELS[info['type']]}] {umo}"
-            for i, (umo, info) in enumerate(self._subscriptions.items(), 1)
-        )
+        now = self._now()
+        lines = [f"已订阅 {len(self._subscriptions)} 个会话"]
+        for i, (umo, info) in enumerate(self._subscriptions.items(), 1):
+            status = ""
+            attempt = info.attempt
+            if info.last_sent == now.date().isoformat():
+                status = " · 今天已发送"
+            elif attempt and attempt.day == now.date().isoformat():
+                if attempt.retry_at is None:
+                    status = " · 发送结果待确认，请核对会话消息"
+                elif attempt.count >= MAX_ATTEMPTS:
+                    status = f" · 今日已失败 {attempt.count} 次，明天恢复"
+                else:
+                    retry = dt.datetime.fromtimestamp(attempt.retry_at, BEIJING)
+                    if retry.date() != now.date():
+                        status = " · 今日不再重试"
+                    elif retry > now:
+                        status = f" · 已失败 {attempt.count} 次，{retry:%H:%M:%S} 后重试"
+                    else:
+                        status = f" · 已失败 {attempt.count} 次，等待重试"
+            lines.append(f"{i}. [{FEED_LABELS[info.feed]}] {umo}{status}")
         yield event.plain_result("\n".join(lines))
 
     @filter.command("生日测试")
     async def test_push(self, event: AstrMessageEvent):
-        """立即推送到全部订阅会话；不改变每日自动推送记录。"""
+        """在当前会话预览今天的推送，未订阅时预览全部类型。"""
         if not self._check_admin(event):
             yield event.plain_result("只有管理员可以执行生日测试。")
+            return
+        now = self._now()
+        umo = event.unified_msg_origin
+        info = self._subscriptions.get(umo)
+        try:
+            entry = await self._service.get(now.month, now.day)
+            chain = self._message(umo, entry, now.month, now.day, info.feed if info else "all")
+        except Exception as exc:
+            logger.warning("[%s] 预览失败（%s）", PLUGIN_NAME, type(exc).__name__)
+            yield event.plain_result("暂时无法预览生日推送，请检查网络和本地缓存后重试。")
+            return
+        yield event.chain_result(chain.chain)
+
+    @filter.command("生日全量测试")
+    async def test_all(self, event: AstrMessageEvent):
+        """管理员立即向所有订阅会话发送一次，不影响自动推送记录。"""
+        if not event.is_admin():
+            yield event.plain_result("只有管理员可以向所有订阅会话发送测试消息。")
             return
         if self._push_lock.locked():
             yield event.plain_result("已有生日推送正在进行，请稍后再试。")
             return
+        if not self._subscriptions:
+            yield event.plain_result("暂无订阅会话。")
+            return
         now = self._now()
         try:
             ok, total = await self._push_to_all(now.month, now.day)
-            yield event.plain_result(f"测试推送完成：{ok}/{total} 个会话成功。")
-        except (ConnectionError, OSError, sqlite3.Error) as exc:
-            yield event.plain_result(f"测试推送失败：{exc}")
+        except Exception as exc:
+            logger.warning("[%s] 全量测试失败（%s）", PLUGIN_NAME, type(exc).__name__)
+            yield event.plain_result("暂时无法获取生日数据，请检查网络和本地缓存后重试。")
+            return
+        result = f"全量测试已确认发送 {ok}/{total} 个会话。"
+        if ok != total:
+            result += "请先核对消息和平台日志，避免重复发送。"
+        yield event.plain_result(result)

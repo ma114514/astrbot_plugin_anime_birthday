@@ -19,7 +19,7 @@ else:
 
 logger = logging.getLogger(__name__)
 BASE_URL = "https://zh.moegirl.org.cn"
-USER_AGENT = "AstrBot-AnimeBirthday/2.0 (birthday cache; low-frequency requests)"
+USER_AGENT = "AstrBot-AnimeBirthday/1.1.0 (birthday cache; low-frequency requests)"
 SKIP_NAMESPACES = {
     "user",
     "user_talk",

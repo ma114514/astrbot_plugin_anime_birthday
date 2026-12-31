@@ -14,7 +14,7 @@
     "description": "单个分组最多展示的角色数量",
     "type": "int",
     "default": 30,
-    "hint": "范围 1-200，超出显示总数；合并转发另受 max_forward_characters 限制"
+    "hint": "可填 1 至 200。超出时显示总数，合并转发另设人数上限。"
   },
   "only_with_origin": {
     "description": "排除无法识别出处的角色",
@@ -28,7 +28,8 @@
     "hint": "仅 QQ(aiocqhttp) 平台支持合并转发"
   },
   "admin_only": {
-    "description": "仅管理员可执行订阅/退订/测试等管理指令",
+    "description": "仅管理员可管理订阅、预览推送和刷新缓存",
+    "hint": "关闭后所有人可使用这些指令。全量测试始终仅限管理员。",
     "type": "bool",
     "default": true
   },
@@ -36,7 +37,7 @@
     "description": "生日缓存有效天数",
     "type": "int",
     "default": 30,
-    "hint": "范围 1-3650，过期后按需更新；更新失败保留旧数据"
+    "hint": "可填 1 至 3650。过期后按需更新，更新失败保留旧数据。"
   },
   "work_cache_days": {
     "description": "作品类型缓存有效天数",

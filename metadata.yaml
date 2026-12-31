@@ -1,6 +1,7 @@
 name: astrbot_plugin_anime_birthday
+display_name: 角色生日
 desc: 本地缓存动漫与游戏角色生日，按 Galgame、游戏、番剧订阅每日推送
-help: /今日生日；/生日查询 3月8日；/生日订阅 gal|游戏|番剧|全部；/生日缓存；/生日刷新
-version: v1.0.0
+help: /今日生日、/生日查询 3月8日、/生日订阅 全部、/生日测试、/生日订阅列表、/生日退订、/生日缓存、/生日刷新。管理员可用 /生日全量测试 向全部订阅会话发送消息。
+version: v1.1.0
 author: ma114514
 repo: https://github.com/ma114514/astrbot_plugin_anime_birthday

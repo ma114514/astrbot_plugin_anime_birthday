@@ -1,10 +1,11 @@
 import asyncio
-import json
+import datetime as dt
 import sqlite3
 import sys
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -13,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from birthday_service import BirthdayService
 from moegirl_api import FetchResult
-from storage import BirthdayEntry, BirthdayStore, date_key
+from storage import BEIJING, Attempt, BirthdayEntry, BirthdayStore, Subscription, date_key
 
 CHARACTERS = [
     {
@@ -32,42 +33,111 @@ class StorageTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.store = BirthdayStore(self.temp.name)
 
-    def test_legacy_migration_preserves_subscriptions_and_original(self):
-        legacy = {
-            "subscriptions": {"qq:group:1": {"type": "game"}, "broken": {"type": []}},
-            "last_sent": "2026-09-05",
-            "cache": {"v3-9-5": CHARACTERS, "v3-2-30": CHARACTERS},
-            "work_cache": {"作品 A": "game_anime", "旧游戏": "gal", "过期分类": "both"},
-        }
-        path = Path(self.temp.name) / "state.json"
-        original = json.dumps(legacy, ensure_ascii=False)
-        path.write_text(original, encoding="utf-8")
-        self.store.initialize()
-        self.assertEqual(
-            self.store.subscriptions()["qq:group:1"], {"type": "game", "last_sent": "2026-09-05"}
-        )
-        self.assertEqual(self.store.subscriptions()["broken"]["type"], "all")
-        self.assertEqual(self.store.get_day("09-05").characters, CHARACTERS)
-        self.assertEqual(self.store.get_day("09-05").fetched_at, 0)
-        self.assertIsNone(self.store.get_day("02-30"))
-        self.assertEqual(self.store.get_work("旧游戏")[0], "gal")
-        self.assertIsNone(self.store.get_work("过期分类"))
-        self.store.unsubscribe("qq:group:1")
-        self.store.initialize()
-        self.assertNotIn("qq:group:1", self.store.subscriptions())
-        self.assertEqual(path.read_text(encoding="utf-8"), original)
+        self.now = dt.datetime(2026, 9, 5, 9, tzinfo=BEIJING)
 
-    def test_list_subscriptions_and_corrupt_legacy(self):
-        path = Path(self.temp.name) / "state.json"
-        path.write_text(json.dumps({"subscriptions": ["one", "two", None]}), encoding="utf-8")
-        self.store.initialize()
-        self.assertEqual(set(self.store.subscriptions()), {"one", "two"})
-        self.assertEqual(self.store.subscriptions()["one"]["type"], "all")
-        with tempfile.TemporaryDirectory() as second:
-            (Path(second) / "state.json").write_text("{bad", encoding="utf-8")
-            store = BirthdayStore(second)
-            store.initialize()
-            self.assertEqual(store.subscriptions(), {})
+    def reopen(self):
+        store = BirthdayStore(self.temp.name)
+        store.initialize()
+        return store
+
+    def test_initialize_keeps_subscriptions_and_cached_data(self):
+        store = self.reopen()
+        info = store.subscribe("one", "anime")
+        store.put_day("09-05", BirthdayEntry(CHARACTERS, time.time()))
+        store.put_work("作品 A", "game", self.now.timestamp())
+        restarted = self.reopen()
+        self.assertEqual(restarted.subscriptions(), {"one": info})
+        self.assertEqual(restarted.get_day("09-05").characters, CHARACTERS)
+        self.assertEqual(restarted.get_work("作品 A"), ("game", self.now.timestamp()))
+
+    def test_daily_limit_and_retry_deadline_survive_restart(self):
+        store = self.reopen()
+        info = store.subscribe("one", "all")
+        now = self.now
+        for count in range(1, 4):
+            won, info = store.begin_attempt("one", info, now)
+            self.assertTrue(won)
+            self.assertEqual(info.attempt, Attempt("2026-09-05", count, None))
+            self.assertIsNone(info.delay(now))
+            failed_at = now + dt.timedelta(seconds=28)
+            store.finish_attempt("one", info.attempt, False, failed_at)
+            store = self.reopen()
+            info = store.subscriptions()["one"]
+            self.assertEqual(
+                info.attempt, Attempt("2026-09-05", count, failed_at.timestamp() + 600)
+            )
+            before = failed_at + dt.timedelta(seconds=599)
+            self.assertFalse(store.begin_attempt("one", info, before)[0])
+            now = before + dt.timedelta(seconds=1)
+            self.assertEqual(info.delay(now), 0 if count < 3 else None)
+        self.assertFalse(store.begin_attempt("one", info, now)[0])
+        tomorrow = self.now + dt.timedelta(days=1)
+        won, next_info = store.begin_attempt("one", info, tomorrow)
+        self.assertTrue(won)
+        self.assertEqual(next_info.attempt, Attempt("2026-09-06", 1, None))
+        # A late failure from yesterday cannot undo the new reservation.
+        store.finish_attempt("one", info.attempt, False, tomorrow)
+        self.assertEqual(store.subscriptions()["one"], next_info)
+
+    def test_midnight_in_beijing_clears_yesterdays_wait_even_with_utc_input(self):
+        store = self.reopen()
+        info = store.subscribe("one", "all")
+        now = dt.datetime(2026, 12, 31, 15, 59, tzinfo=dt.timezone.utc)
+        _, info = store.begin_attempt("one", info, now, failed=True)
+        self.assertEqual(info.attempt.day, "2026-12-31")
+        self.assertEqual(info.delay(now), 600)
+        midnight = now + dt.timedelta(minutes=1)
+        self.assertEqual(info.delay(midnight), 0)
+        _, info = store.begin_attempt("one", info, midnight)
+        self.assertEqual(info.attempt, Attempt("2027-01-01", 1, None))
+
+    def test_concurrent_stores_only_one_can_reserve_each_attempt(self):
+        store = self.reopen()
+        info = store.subscribe("one", "all")
+        now = self.now
+        for i in range(1, 4):
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                workers = [
+                    pool.submit(BirthdayStore(self.temp.name).begin_attempt, "one", info, now)
+                    for _ in range(12)
+                ]
+                results = [worker.result(timeout=15) for worker in workers]
+            self.assertEqual(sum(won for won, _ in results), 1)
+            self.assertEqual({row.attempt.count for _, row in results}, {i})
+            info = store.finish_attempt("one", results[0][1].attempt, False, now)
+            now += dt.timedelta(minutes=10)
+        self.assertFalse(store.begin_attempt("one", info, now)[0])
+
+    def test_changed_subscription_preserves_failure_and_refuses_stale_worker(self):
+        store = self.reopen()
+        old = store.subscribe("one", "all")
+        changed = store.subscribe("one", "gal")
+        self.assertEqual(store.begin_attempt("one", old, self.now), (False, changed))
+        _, failed = store.begin_attempt("one", changed, self.now, failed=True)
+        current = store.subscribe("one", "game")
+        self.assertEqual(current.attempt, failed.attempt)
+        self.assertEqual(current.delay(self.now), 600)
+        store.unsubscribe("one")
+        self.assertNotIn("one", self.reopen().subscriptions())
+        self.assertEqual(store.begin_attempt("one", current, self.now), (False, None))
+        with closing(store._connect()) as db:
+            self.assertFalse(db.execute("SELECT * FROM daily_attempts").fetchall())
+
+    def test_interrupted_send_blocks_retry_but_pre_send_cancel_restores_previous(self):
+        store = self.reopen()
+        info = store.subscribe("one", "all")
+        _, failed = store.begin_attempt("one", info, self.now, failed=True)
+        now = self.now + dt.timedelta(minutes=10)
+        _, reserved = store.begin_attempt("one", failed, now)
+        resumed = self.reopen().subscriptions()["one"]
+        self.assertEqual(resumed, reserved)
+        self.assertIsNone(resumed.delay(now + dt.timedelta(hours=1)))
+        store.cancel_unsent("one", reserved.attempt, failed.attempt)
+        self.assertEqual(store.subscriptions()["one"], failed)
+        _, reserved = store.begin_attempt("one", failed, now)
+        store.finish_attempt("one", reserved.attempt, True, now)
+        store.cancel_unsent("one", reserved.attempt, failed.attempt)
+        self.assertEqual(store.subscriptions()["one"], Subscription("all", "2026-09-05"))
 
     def test_corrupt_day_is_not_served_and_other_days_survive(self):
         self.store.initialize()
@@ -85,12 +155,11 @@ class StorageTests(unittest.TestCase):
 
     def test_subscription_change_preserves_last_sent(self):
         self.store.initialize()
-        self.store.subscribe("one", "all")
-        self.store.mark_sent("one", "2026-09-05")
+        info = self.store.subscribe("one", "all")
+        _, current = self.store.begin_attempt("one", info, self.now)
+        self.store.finish_attempt("one", current.attempt, True, self.now)
         self.store.subscribe("one", "gal")
-        self.assertEqual(
-            self.store.subscriptions()["one"], {"type": "gal", "last_sent": "2026-09-05"}
-        )
+        self.assertEqual(self.store.subscriptions()["one"], Subscription("gal", "2026-09-05"))
 
 
 class CacheTests(unittest.IsolatedAsyncioTestCase):
